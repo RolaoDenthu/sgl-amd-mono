@@ -623,9 +623,9 @@ def run_k1(key: MonoBuild, sl, front, a: dict, ep, k2=None, early=None):
         # waited for them to land
         qkv_first=QKV0,
         kv_first=KV0,
-        # TP4: a row tile's sums each on one CTA, so no partial crosses CTAs and each
-        # wqkv CTA's wq_b weights go out right past its own GEMV
-        row_halves=tp == 4,
+        # TP4 and TP8: a row tile's sums each on one CTA, so no partial crosses CTAs and
+        # each wqkv CTA's wq_b weights go out right past its own GEMV
+        row_halves=tp in (4, 8),
     )
     if const_expr(key.tok_par):
         # K1's outputs hold every row: copy in the rows the other ranks computed
