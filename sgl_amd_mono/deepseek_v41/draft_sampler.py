@@ -2,8 +2,9 @@
 """A sampled DSpark draft's Markov block, its step logits included, in one launch
 (``gfx950/markov``), offered through SGLang's draft sampler entry where the
 draft's Markov head and step logits have the layout the kernels read. The step logits are
-SGLang's whole rows: a sampled sequence's are gathered from every rank's shard, a
-temperature-0 sequence's stay as SGLang's buffer holds them.
+SGLang's rows: whole, a sampled sequence's gathered from every rank's shard, or (SGLang's
+sharded accept) this rank's shard alone; a temperature-0 sequence's stay as SGLang's
+buffer holds them.
 ``SGLANG_AMD_MONO_DSV41_MARKOV=0`` keeps SGLang's steps."""
 
 from __future__ import annotations
@@ -108,8 +109,11 @@ def _why_not(model, step_logits) -> str | None:
         return "no fp32 step logits"
     if step_logits.shape[1] > markov.MAX_STEPS:
         return f"{step_logits.shape[1]} draft steps, the kernel's at most {markov.MAX_STEPS}"
-    if step_logits.shape[-1] != head.vocab_size:
-        return f"step logits {step_logits.shape[-1]} wide, not the vocab's {head.vocab_size}"
+    if step_logits.shape[-1] not in (head.vocab_size, part):
+        return (
+            f"step logits {step_logits.shape[-1]} wide, neither the vocab's "
+            f"{head.vocab_size} nor the shard's {part}"
+        )
     if shard.org_vocab_start != group.rank_in_group * part or part % 4:
         return f"vocab shards of {part} not at the ranks' multiples of the partition"
     return None
@@ -145,7 +149,7 @@ class _Sampler:
     def block(self, base_logits, anchor, temps, noise, out, step_logits):
         """Every step of a [bs, gamma, padded] base logits block: tokens to ``out``
         ([bs * gamma]), the sampled sequences' step logits to ``step_logits``
-        ([bs, gamma, vocab])."""
+        ([bs, gamma, vocab], or [bs, gamma, part]: this rank's shard)."""
         x = self.exchange
         self.ops.markov_block(
             base_logits, self.embed, self.head, anchor, temps, noise.offset,

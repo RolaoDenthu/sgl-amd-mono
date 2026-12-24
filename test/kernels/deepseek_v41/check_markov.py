@@ -90,24 +90,35 @@ def against_sglang(rank, tp, cpu, dev, w1, w2, gamma) -> list:
     )  # fmt: skip
     g = torch.Generator(device=dev).manual_seed(1234)  # alike on every rank
     gb = torch.Generator(device=dev).manual_seed(4321 + rank)  # each rank's own shard
+    shard_logits = torch.zeros(top, gamma, part, dtype=torch.float32, device=dev)
+    why = draft_sampler._why_not(model, shard_logits)
+    if why is not None:
+        return [f"the static rules refuse the head's shard-wide step logits: {why}"]
     fails = []
-    for bs in range(1, top + 1):
+    # (requests, step logits on this rank's shard alone: SGLang's sharded accept)
+    for bs, sharded in [(b, sh) for sh in (False, True) for b in range(1, top + 1)]:
         base = (torch.randn(bs, gamma, part, generator=gb, device=dev) * 3).bfloat16()
         anchor = torch.randint(0, VOCAB, (bs,), generator=g, device=dev).long()
         temps = torch.tensor([1.0, 0.0, 0.7, 1.3][:bs], device=dev)
         offset = torch.randint(0, 1 << 30, (1,), generator=g, device=dev)
-        want_logits = torch.empty(bs, gamma, VOCAB, dtype=torch.float32, device=dev)
+        width = part if sharded else VOCAB
+        want_logits = torch.zeros(bs, gamma, width, dtype=torch.float32, device=dev)
         want, _ = draft_markov_block(
             markov_head=head, base_logits=base, anchor_tokens=anchor, draft_hidden=None,
             step_temperatures=temps, noise=DraftNoise(key=key, offset=offset.clone()),
             tp_sync=_NoSync(), logits_out=want_logits, greedy_draft=False,
+            sharded_accept=sharded,
         )  # fmt: skip
         got_logits = torch.zeros_like(want_logits)
         got = torch.empty(bs * gamma, dtype=torch.int64, device=dev)
         n = DraftNoise(key=key, offset=offset.clone())
         sampler.block(base, anchor, temps, n, got, got_logits)
         torch.cuda.synchronize()
-        whole = group.all_gather(base.float(), dim=-1)[..., :VOCAB]
+        whole = (
+            base.float()
+            if sharded
+            else group.all_gather(base.float(), dim=-1)[..., :VOCAB]
+        )
         sampled = temps != 0
         # the bias GEMV sums in another order: a bf16 rounding flip of the bias now and then
         bias = (want_logits - whole).abs()[sampled]
@@ -123,12 +134,12 @@ def against_sglang(rank, tp, cpu, dev, w1, w2, gamma) -> list:
             bad.append("the noise counter did not advance once")
         if rank == 0:
             print(
-                f"vs SGLang's draft_markov_block bs={bs} "
+                f"vs SGLang's draft_markov_block bs={bs}{' (shard-wide step logits)' if sharded else ''} "
                 f"{'PASS' if not bad else 'FAIL: ' + '; '.join(bad)}",
                 flush=True,
             )
         if bad:
-            fails.append(f"draft_markov_block bs={bs}")
+            fails.append(f"draft_markov_block bs={bs} sharded={sharded}")
     sampler.exchange.close()
     return fails
 

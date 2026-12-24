@@ -60,6 +60,7 @@ struct Params {
     uint32_t       *counts; // [blocks] each block's launches
     float          *whole; // sequence s's step t row at whole + s * whole_seq_stride + t * whole_step_stride, [vocab]
     int64_t         whole_seq_stride, whole_step_stride;
+    int             own_only; // whole is [part]: this rank's shard alone
     void           *recv[MAX_TP]; // every rank's exchange buffer
     uint64_t        deadline_ticks;
 };
@@ -559,9 +560,10 @@ markov_block_kernel(const Params p) {
         if (p.temps[seq] == 0.0f) {
             continue;
         }
-        for (int rs = 0; rs < p.gamma * p.tp; ++rs) {
-            const int       step = rs / p.tp, src = rs % p.tp;
-            const int       start = src * p.part;
+        const int sources = p.own_only ? 1 : p.tp;
+        for (int rs = 0; rs < p.gamma * sources; ++rs) {
+            const int       step = rs / sources, src = p.own_only ? p.rank : rs % sources;
+            const int       start = p.own_only ? 0 : src * p.part;
             const int       quads = min(p.part, p.vocab - start) / 4;
             const uint32x4 *from  = reinterpret_cast<const uint32x4 *>(
                                        static_cast<const char *>(p.recv[src]) + EXCHANGE_BYTES) +
@@ -586,7 +588,7 @@ void check(const at::Tensor &t, const at::Tensor &ref, at::ScalarType dtype, con
 // [nseq] int64, temps [nseq] f32, offset [1] int64 (advanced once), out int64 (sequence s's step t token at
 // s * out_stride + t), control int32 [blocks] (zeroed once), peers [tp] int64 on the host: every
 // rank's exchange buffer; whole [nseq, gamma, vocab] f32 (any outer strides): a sampled sequence's step logits,
-// every rank's shard of part columns
+// every rank's shard of part columns; or [nseq, gamma, part]: this rank's shard alone
 void markov_block(const at::Tensor &base, const at::Tensor &embed, const at::Tensor &head, const at::Tensor &anchor,
                   const at::Tensor &temps, at::Tensor &offset, int64_t key, int64_t vocab_start, at::Tensor &out,
                   int64_t out_stride, at::Tensor &tok, at::Tensor &control, const at::Tensor &peers, int64_t rank,
@@ -618,7 +620,9 @@ void markov_block(const at::Tensor &base, const at::Tensor &embed, const at::Ten
     TORCH_CHECK(part % 4 == 0 && vocab % 4 == 0 && whole.stride(0) % 4 == 0 && whole.stride(1) % 4 == 0 &&
                     reinterpret_cast<uintptr_t>(whole.data_ptr()) % 16 == 0 && base.size(2) <= part,
                 "16 B aligned rows and shards, the padded shard within part");
-    TORCH_CHECK(peers.numel() * part >= vocab && (peers.numel() - 1) * part < vocab, "the shards tile the vocab");
+    const bool own_only = vocab == part && peers.numel() > 1;
+    TORCH_CHECK(own_only || (peers.numel() * part >= vocab && (peers.numel() - 1) * part < vocab),
+                "whole is the vocab the shards tile, or one shard");
     Params p{};
     p.logits        = static_cast<const bfloat16 *>(base.data_ptr());
     p.logits_stride = base.stride(0);
@@ -652,6 +656,7 @@ void markov_block(const at::Tensor &base, const at::Tensor &embed, const at::Ten
     p.whole            = whole.data_ptr<float>();
     p.whole_seq_stride = whole.stride(0);
     p.whole_step_stride = whole.stride(1);
+    p.own_only         = own_only;
     p.deadline_ticks   = static_cast<uint64_t>(deadline_s * 1e8); // the 100 MHz realtime clock
     for (int r = 0; r < p.tp; ++r) {
         p.recv[r] = reinterpret_cast<void *>(peers.data_ptr<int64_t>()[r]);
