@@ -215,6 +215,109 @@ def _check_draft_head(device) -> int:
     return bad
 
 
+def _check_accept(device) -> int:
+    """glue/accept's argmax and block accept vs SGLang's, bitwise: the argmax inside a captured
+    graph (where it takes the split-row launch) on rows with ties and NaNs; the block accept's
+    static buffers with a real and a simulated length, eager and replayed."""
+    import sglang.srt.speculative.dspark_components.dspark_verify as verify
+    from sglang.kernels.ops.sampling import argmax as sampling_argmax
+    from sglang.srt.sampling.verify_accept import BlockAccept
+
+    from sgl_amd_mono.deepseek_v41.glue import accept
+
+    g = torch.Generator(device=device).manual_seed(11)
+    bad = 0
+    vocab, gamma, t = 129280, 5, 6
+    for rows in (1, 6, 12, 48):
+        logits = torch.randn(rows, vocab, generator=g, device=device)
+        top = logits.amax(dim=1)
+        # a tie at two columns in every row; NaNs at two columns in the odd rows
+        logits[:, 70000] = top + 1
+        logits[:, 3] = top + 1
+        logits[1::2, 90000] = float("nan")
+        logits[1::2, 11] = float("nan")
+        want = sampling_argmax(logits)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            got = accept._argmax(sampling_argmax, logits)
+        graph.replay()
+        torch.cuda.synchronize()
+        why = differs(want, got, "argmax")
+        print(f"argmax {rows} rows: {why or 'ok'}")
+        bad += why is not None
+    sync = SimpleNamespace(enabled=lambda site: False, sync=lambda site, v: v)
+
+    def buffers(bs):
+        z = lambda *shape, dtype: torch.full(shape, -7, dtype=dtype, device=device)  # noqa: E731
+        out = BlockAccept(
+            num_correct_drafts=z(bs, dtype=torch.int64),
+            bonus_tokens=z(bs, dtype=torch.int64),
+            cap_trim_lens=z(bs, dtype=torch.int32),
+            accept_lens=z(bs, dtype=torch.int32),
+            new_seq_lens=z(bs, dtype=torch.int64),
+            tokens=z(bs, t, dtype=torch.int64),
+        )
+        return out, z(bs, dtype=torch.int32)
+
+    for bs in (1, 2, 4, 8):
+        for simulated in (False, True):
+            for cl_dtype in (torch.int32, torch.int64):
+                kw = dict(
+                    correct_len=torch.randint(
+                        0, gamma + 1, (bs,), generator=g, device=device
+                    ).to(cl_dtype),
+                    bonus=torch.randint(0, vocab, (bs,), generator=g, device=device),
+                    cap_trim_lens=torch.randint(
+                        0, 3, (bs,), generator=g, device=device
+                    ).int(),
+                    prefix_lens=torch.randint(
+                        1, 1 << 20, (bs,), generator=g, device=device
+                    ),
+                    draft_tokens=torch.randint(
+                        0, vocab, (bs, gamma), generator=g, device=device
+                    ),
+                    gamma=gamma,
+                    verify_num_draft_tokens=t,
+                    tp_sync=sync,
+                    sync_site=verify.SpecTpSyncSite.DSPARK_ACCEPT_GRAPH,
+                )
+                if simulated:
+                    kw["simulated_num_correct_drafts"] = torch.randint(
+                        0, gamma + 1, (1,), generator=g, device=device
+                    )
+                    kw["target_logits"] = torch.randn(
+                        bs * t, vocab, generator=g, device=device
+                    )
+                want, want_blk = buffers(bs)
+                verify.build_block_accept(
+                    **kw, out=want, block_accept_lens_out=want_blk
+                )
+                got, got_blk = buffers(bs)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    accept._block_accept(
+                        verify.build_block_accept,
+                        **kw,
+                        out=got,
+                        block_accept_lens_out=got_blk,
+                    )
+                graph.replay()
+                torch.cuda.synchronize()
+                why = None
+                for name in (
+                    "num_correct_drafts", "bonus_tokens", "cap_trim_lens",
+                    "accept_lens", "new_seq_lens", "tokens",
+                ):  # fmt: skip
+                    why = why or differs(getattr(want, name), getattr(got, name), name)
+                why = why or differs(want_blk, got_blk, "block_accept_lens")
+                print(
+                    f"block accept bs {bs} simulated {simulated} "
+                    f"{cl_dtype}: {why or 'ok'}"
+                )
+                bad += why is not None
+    return bad
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--trials", type=int, default=20)
@@ -297,6 +400,7 @@ def main():
         bad += why is not None
     bad += _check_inject(device)
     bad += _check_draft_head(device)
+    bad += _check_accept(device)
     print("FAILED" if bad else "PASSED")
     sys.exit(1 if bad else 0)
 
