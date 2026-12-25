@@ -13,6 +13,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T, as_ir_value
 
 from sgl_amd_mono.common import guard
+from sgl_amd_mono.common.code_warm import warm_launch_code
 from sgl_amd_mono.common.epoch import (
     EPOCH_MARKS,
     epoch_begin,
@@ -769,6 +770,7 @@ def build_mono_k1(key: MonoBuild):
     ):
         _ = keyed
         warm_kernargs(K1_KERNARG_BYTES)
+        warm_launch_code(fx.thread_idx.x, fx.block_idx.x)
         # every wait runs under the guard, so a timeout flags every peer and stops the launch
         with guard.scope(
             guard.Guard(
@@ -2449,6 +2451,7 @@ def build_mono_layer(key: MonoBuild):
     ):
         _ = keyed
         warm_kernargs(max(offsets.values()) + 8)
+        warm_launch_code(fx.thread_idx.x, fx.block_idx.x)
         # every wait runs under the guard, so a timeout flags every peer and stops the launch
         with guard.scope(
             guard.Guard(
