@@ -59,7 +59,6 @@ SGLANG_READS = {
         "build_block_accept(simulate_bonus_sampling_info)",
         "build_block_accept(out)",
         "build_block_accept(block_accept_lens_out)",
-        "_simulated_rows",
     ),
     "kernels/ops/speculative/dspark/dspark_accept.py": ("sampling_argmax",),
     "kernels/ops/speculative/row_argmax.py": (
@@ -164,27 +163,40 @@ def _argmax(orig, logits):
 
 @triton.jit
 def _block_accept_kernel(
-    CL, BONUS, TRIM, PREFIX, DRAFT,
+    CL, BONUS, TRIM, PREFIX, DRAFT, SIM, PRED,
     O_CL, O_BONUS, O_TRIM, O_ACC, O_SEQ, O_TOK, O_BLK,
     bs, gamma, T,
+    HAS_SIM: tl.constexpr,
+    HAS_PRED: tl.constexpr,
     HAS_BLK: tl.constexpr,
     BLOCK: tl.constexpr,
 ):  # fmt: skip
     """SGLang's FinalizeAcceptLens and BuildOutTokens and the copies into the static
     buffers: every load before any store, so a buffer that is also an input reads as
-    SGLang's sequence does."""
+    SGLang's sequence does. ``HAS_SIM``: every request's length is ``SIM``'s one value;
+    ``HAS_PRED``: with it, a request's bonus is its row ``length``'s argmax of the step's
+    ``PRED`` [bs, T]."""
     offs = tl.arange(0, BLOCK)
     m = offs < bs
-    cl = tl.load(CL + offs, mask=m, other=0)
-    bonus = tl.load(BONUS + offs, mask=m, other=0)
-    trim = tl.load(TRIM + offs, mask=m, other=0).to(tl.int32)
-    prefix = tl.load(PREFIX + offs, mask=m, other=0)
-    commit = cl.to(tl.int32) + 1
     mt = offs < bs * T
     b = offs // T
     k = offs % T
-    clb = tl.load(CL + b, mask=mt, other=0).to(tl.int32)
-    bonus_b = tl.load(BONUS + b, mask=mt, other=0).to(tl.int64)
+    if HAS_SIM:
+        zero = offs * 0
+        cl = tl.load(SIM + zero).to(CL.dtype.element_ty)
+        clb = cl.to(tl.int32)
+    else:
+        cl = tl.load(CL + offs, mask=m, other=0)
+        clb = tl.load(CL + b, mask=mt, other=0).to(tl.int32)
+    if HAS_PRED:
+        bonus = tl.load(PRED + offs * T + cl.to(tl.int32), mask=m, other=0)
+        bonus_b = tl.load(PRED + b * T + clb, mask=mt, other=0).to(tl.int64)
+    else:
+        bonus = tl.load(BONUS + offs, mask=m, other=0)
+        bonus_b = tl.load(BONUS + b, mask=mt, other=0).to(tl.int64)
+    trim = tl.load(TRIM + offs, mask=m, other=0).to(tl.int32)
+    prefix = tl.load(PREFIX + offs, mask=m, other=0)
+    commit = cl.to(tl.int32) + 1
     draft = tl.load(DRAFT + b * gamma + k, mask=mt & (k < gamma), other=0).to(tl.int64)
     # a rejected draft never reaches a token gather
     tok = tl.where(k == clb, bonus_b, tl.where(k < clb, draft, 0))
@@ -235,35 +247,39 @@ def _block_why(args, kw) -> str | None:
         return "the accept's rows are not [bs] / [bs, width] contiguous"
     if bs * t > BLOCK_CELLS:
         return f"{bs * t} cells"
+    simulated, logits = kw.get("simulated_num_correct_drafts"), kw.get("target_logits")
+    if simulated is not None and not (simulated.is_cuda and simulated.numel() == 1):
+        return "the simulated length is not one value"
+    if simulated is not None and logits is not None and logits.shape[0] != bs * t:
+        return "the step's logits are not a row a (request, slot)"
     return None
 
 
 def _block_accept(orig, *args, **kw):
-    """``build_block_accept`` into its static buffers in one launch; the simulated length's
-    bonus, the simulated row's argmax, by ``_argmax``."""
+    """``build_block_accept`` into its static buffers in one launch, a simulated length and
+    its bonus (the simulated row's argmax, by ``_argmax``) inside it."""
     why = _block_why(args, kw)
     if not chose("block_accept", why is None, why):
         return orig(*args, **kw)
     correct_len, bonus, out = kw["correct_len"], kw["bonus"], kw["out"]
     bs, t = correct_len.shape[0], kw["verify_num_draft_tokens"]
-    simulated = kw.get("simulated_num_correct_drafts")
-    if simulated is not None:
-        # the accept runs as served; only its length is replaced
-        correct_len = simulated.repeat(bs).to(correct_len.dtype)
-        logits = kw.get("target_logits")
-        if logits is not None:
-            rows = logits.index_select(
-                0, sys.modules[VERIFY]._simulated_rows(correct_len, t)
-            )
-            bonus = (
-                _argmax(lambda x: x.argmax(dim=-1), rows).to(bonus.dtype).view_as(bonus)
-            )
+    # a simulated length: the accept runs as served, only its length is replaced, and the
+    # bonus is the simulated row's argmax. The launch reads both: the one length, and the
+    # step's row argmaxes (every row's, without a copy of the simulated rows)
+    simulated, logits = kw.get("simulated_num_correct_drafts"), kw.get("target_logits")
+    predict = None
+    if simulated is not None and logits is not None:
+        predict = _argmax(lambda x: x.argmax(dim=-1), logits)
     blk = kw.get("block_accept_lens_out")
     _block_accept_kernel[(1,)](
         correct_len, bonus, kw["cap_trim_lens"], kw["prefix_lens"], kw["draft_tokens"],
+        correct_len if simulated is None else simulated,
+        bonus if predict is None else predict,
         out.num_correct_drafts, out.bonus_tokens, out.cap_trim_lens, out.accept_lens,
         out.new_seq_lens, out.tokens, out.accept_lens if blk is None else blk,
         bs, kw["gamma"], t,
+        HAS_SIM=simulated is not None,
+        HAS_PRED=predict is not None,
         HAS_BLK=blk is not None,
         BLOCK=BLOCK_CELLS,
     )  # fmt: skip
